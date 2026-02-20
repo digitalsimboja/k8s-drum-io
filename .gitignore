@@ -1,0 +1,66 @@
+# ============================================================
+# Secrets & credentials — NEVER commit these
+# ============================================================
+.env
+velero-credentials
+/tmp/sealed-secrets-cert-*.pem
+secrets/
+
+# ============================================================
+# Terraform
+# ============================================================
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.tfstate
+terraform/terraform.tfstate.backup
+terraform/*.tfvars
+terraform/override.tf
+terraform/override.tf.json
+terraform/*_override.tf
+terraform/*_override.tf.json
+terraform/.terraformrc
+terraform/terraform.rc
+crash.log
+crash.*.log
+
+# ============================================================
+# Helm
+# ============================================================
+*.tgz
+charts/
+
+# ============================================================
+# Kubernetes / ArgoCD generated outputs
+# ============================================================
+argocd/sealed-secrets/db-sealed.yaml
+argocd/sealed-secrets/db-sealed-dr.yaml
+kubeconfig
+*.kubeconfig
+
+# ============================================================
+# Devbox
+# ============================================================
+.devbox/
+
+# ============================================================
+# macOS
+# ============================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ============================================================
+# Editors
+# ============================================================
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# ============================================================
+# Misc
+# ============================================================
+*.log
+*.bak
+*.tmp

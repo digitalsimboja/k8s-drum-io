@@ -2,16 +2,20 @@
   "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.16.0/.schema/devbox.schema.json",
   "packages": [
     "act@latest",
+    "argocd@latest",
     "civo@latest",
     "cloud-provider-kind@latest",
     "go-task@latest",
     "yq@latest",
     "kind@latest",
     "ko@latest",
+    "kubeseal@latest",
     "kubectl",
+    "kustomize",
     "jq",
     "git",
-    "kustomize"
+    "terraform@latest",
+    "velero@latest"
   ],
   "shell": {
     "init_hook": [

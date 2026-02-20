@@ -1,51 +1,196 @@
 version: "3"
+
 env:
   CIVO_TOKEN: '{{.CIVO_TOKEN}}'
   KUBECONFIG: '{{.KUBECONFIG | default "~/.kube/config"}}'
+
 dotenv:
   ['.env']
+
 vars:
   PRIMARY_REGION: LON1
   DR_REGION: NYC1
   CLUSTER_NAME_PRIMARY: k8s-primary
   CLUSTER_NAME_DR: k8s-dr
   OBJECT_STORE_NAME: drm-velero-bkp
+  OBJECT_STORE_REGION: LON1
   TF_BACKEND_CONTAINER: drm-terraform-state
+  GITOPS_REPO: https://github.com/digitalsimboja/k8s-drum-io
+
 tasks:
   # ======= SETUP ===== #
+
   terraform-init:
-    desc: "Terraform init with civo provider" # replace with openstack in prod
+    desc: "Terraform init with civo provider"
     dir: terraform
     cmds:
       - terraform init --upgrade
+
   provision-infra:
     desc: "Provision primary + DR Clusters + Object Store"
     deps: [terraform-init]
     dir: terraform
     cmds:
-      - terraform apply -auto-approve -var="region_primary={{.PRIMARY_REGION}}" -var="cluster_name_primary={{.CLUSTER_NAME_PRIMARY}}"  -var="cluster_name_dr={{.CLUSTER_NAME_DR}}" -var="object_store_name={{.OBJECT_STORE_NAME}}"
+      - terraform apply -auto-approve
+          -var="region_primary={{.PRIMARY_REGION}}"
+          -var="cluster_name_primary={{.CLUSTER_NAME_PRIMARY}}"
+          -var="cluster_name_dr={{.CLUSTER_NAME_DR}}"
+          -var="object_store_name={{.OBJECT_STORE_NAME}}"
     env:
       CIVO_TOKEN: '{{.CIVO_TOKEN}}'
+
   merge-kubeconfigs:
     desc: "Merge primary and DR kubeconfigs"
     cmds:
       - civo k8s config {{.CLUSTER_NAME_PRIMARY}} --region {{.PRIMARY_REGION}} --save --merge
       - civo k8s config {{.CLUSTER_NAME_DR}} --region {{.DR_REGION}} --save --merge
+
   install-gitops:
-    desc: "Insstall Argo CD + Sealed secrets on both clusters"
-    deps:
-      [merge-kubeconfigs]
+    desc: "Install Argo CD + Sealed Secrets on both clusters"
+    deps: [merge-kubeconfigs]
     cmds:
+      # Add all required Helm repos once
+      - helm repo add argo https://argoproj.github.io/argo-helm
+      - helm repo add sealed-secrets https://bitnami-labs.github.io/sealed-secrets
+      - helm repo update
+      # Primary cluster
       - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
-      - helm repo add argo https://argoproj.github.io/argo-helm && helm repo update
       - helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --wait
-      - helm upgrade --install sealed-secrets sealed-secrets/sealed-secrets --namespace kube-system --set-string fullnameOverride=sealed-secrets-controller
+      - helm upgrade --install sealed-secrets-controller sealed-secrets/sealed-secrets
+          --namespace kube-system
+          --set-string fullnameOverride=sealed-secrets-controller
+          --wait
+      # DR cluster
       - kubectl config use-context {{.CLUSTER_NAME_DR}}
       - helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --wait
-      - helm upgrade --install sealed-secrets sealed-secrets/sealed-secrets --namespace kube-system --set-string fullnameOverride=sealed-secrets-controller
+      - helm upgrade --install sealed-secrets-controller sealed-secrets/sealed-secrets
+          --namespace kube-system
+          --set-string fullnameOverride=sealed-secrets-controller
+          --wait
+
   generate-sealed-secrets:
-    desc: "Seal example secrets (DB password etc.)"
+    desc: "Seal secrets for each cluster using its own controller cert"
+    deps: [install-gitops]
+    cmds:
+      # Primary cluster - fetch its cert and seal
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
+      - kubeseal --controller-namespace kube-system --fetch-cert > /tmp/sealed-secrets-cert-primary.pem
+      - kubeseal --controller-namespace kube-system
+          --cert /tmp/sealed-secrets-cert-primary.pem
+          < secrets/example-secret.yaml
+          > argocd/sealed-secrets/db-sealed.yaml
+      # DR cluster - fetch its own cert and seal independently
+      # (each controller has a unique key pair; secrets are NOT interchangeable)
+      - kubectl config use-context {{.CLUSTER_NAME_DR}}
+      - kubeseal --controller-namespace kube-system --fetch-cert > /tmp/sealed-secrets-cert-dr.pem
+      - kubeseal --controller-namespace kube-system
+          --cert /tmp/sealed-secrets-cert-dr.pem
+          < secrets/example-secret.yaml
+          > argocd/sealed-secrets/db-sealed-dr.yaml
+
+  deploy-apps:
+    desc: "Deploy Helm Umbrella Chart via Argo CD on both clusters"
     cmds:
       - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
-      - kubeseal --controller-namespace kube-system --cert /tmp/sealed-secrets-cert.pem < secrets/example-secret.yaml > argocd/sealed-secrets/db-sealed.yaml
-      - cp argocd/sealed-secrets/db-sealed.yaml argocd/sealed-secrets/db-sealed-dr.yaml
+      - argocd app create umbrella-app
+          --repo {{.GITOPS_REPO}}
+          --path helm/umbrella-app
+          --dest-server https://kubernetes.default.svc
+          --dest-namespace production
+          --sync-policy automated
+          --upsert
+          --core
+      - kubectl config use-context {{.CLUSTER_NAME_DR}}
+      - argocd app create umbrella-app
+          --repo {{.GITOPS_REPO}}
+          --path helm/umbrella-app
+          --dest-server https://kubernetes.default.svc
+          --dest-namespace production
+          --sync-policy automated
+          --upsert
+          --core
+
+  # ======= VELERO ===== #
+
+  create-velero-credentials:
+    desc: "Write Velero AWS-format credentials file from env vars"
+    cmds:
+      - |
+        cat <<EOF > ./velero-credentials
+        [default]
+        aws_access_key_id=${OBJECT_STORE_ACCESS_KEY}
+        aws_secret_access_key=${OBJECT_STORE_SECRET_KEY}
+        EOF
+        chmod 600 ./velero-credentials
+        echo "velero-credentials written."
+
+  install-velero:
+    desc: "Install Velero on both clusters (both point to shared PRIMARY_REGION bucket)"
+    deps: [create-velero-credentials]
+    cmds:
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
+      - velero install
+          --provider aws
+          --plugins velero/velero-plugin-for-aws:v1.14.0
+          --bucket {{.OBJECT_STORE_NAME}}
+          --secret-file ./velero-credentials
+          --backup-location-config region=default,s3ForcePathStyle=true,s3Url=https://objectstore.{{.OBJECT_STORE_REGION}}.civo.com
+          --use-volume-snapshots=false
+          --wait
+      - kubectl config use-context {{.CLUSTER_NAME_DR}}
+      - velero install
+          --provider aws
+          --plugins velero/velero-plugin-for-aws:v1.14.0
+          --bucket {{.OBJECT_STORE_NAME}}
+          --secret-file ./velero-credentials
+          --backup-location-config region=default,s3ForcePathStyle=true,s3Url=https://objectstore.{{.OBJECT_STORE_REGION}}.civo.com
+          --use-volume-snapshots=false
+          --wait
+
+  create-velero-backup:
+    desc: "Create full backup of production namespace on Primary cluster"
+    deps: [install-velero]
+    cmds:
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
+      - velero backup create full-backup --include-namespaces production --wait
+      - velero backup describe full-backup
+
+  # ======= OPERATIONS ===== #
+
+  show-loadbalancers:
+    desc: "Show Primary and DR LoadBalancer public IPs"
+    cmds:
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}} && echo "PRIMARY LB:" && kubectl get svc -n production -l app=umbrella -o jsonpath='{.items[*].status.loadBalancer.ingress[0].ip}'
+      - kubectl config use-context {{.CLUSTER_NAME_DR}} && echo "DR LB:" && kubectl get svc -n production -l app=umbrella -o jsonpath='{.items[*].status.loadBalancer.ingress[0].ip}'
+
+  failover-to-dr:
+    desc: "ONE-COMMAND DR FAILOVER (Warm Standby) - restores backup and syncs ArgoCD"
+    cmds:
+      - echo "=== Starting DR Failover ==="
+      - kubectl config use-context {{.CLUSTER_NAME_DR}}
+      # Restore the latest backup into the DR cluster
+      - velero restore create --from-backup full-backup --wait
+      # Use --core to talk directly to the cluster API (no ArgoCD server login needed)
+      - argocd app sync umbrella-app --force --core
+      - echo "=== FAILOVER COMPLETE ==="
+      - task: show-loadbalancers
+
+  # ======= ORCHESTRATION ===== #
+
+  setup-all:
+    desc: "Run entire setup end-to-end (sequential)"
+    cmds:
+      - task: provision-infra
+      - task: merge-kubeconfigs
+      - task: install-gitops
+      - task: generate-sealed-secrets
+      - task: deploy-apps
+      - task: install-velero
+      - task: create-velero-backup
+      - task: show-loadbalancers
+
+  cleanup:
+    desc: "Destroy all resources (use with care)"
+    dir: terraform
+    cmds:
+      - terraform destroy --auto-approve
