@@ -1,0 +1,51 @@
+version: "3"
+env:
+  CIVO_TOKEN: '{{.CIVO_TOKEN}}'
+  KUBECONFIG: '{{.KUBECONFIG | default "~/.kube/config"}}'
+dotenv:
+  ['.env']
+vars:
+  PRIMARY_REGION: LON1
+  DR_REGION: NYC1
+  CLUSTER_NAME_PRIMARY: k8s-primary
+  CLUSTER_NAME_DR: k8s-dr
+  OBJECT_STORE_NAME: drm-velero-bkp
+  TF_BACKEND_CONTAINER: drm-terraform-state
+tasks:
+  # ======= SETUP ===== #
+  terraform-init:
+    desc: "Terraform init with civo provider" # replace with openstack in prod
+    dir: terraform
+    cmds:
+      - terraform init --upgrade
+  provision-infra:
+    desc: "Provision primary + DR Clusters + Object Store"
+    deps: [terraform-init]
+    dir: terraform
+    cmds:
+      - terraform apply -auto-approve -var="region_primary={{.PRIMARY_REGION}}" -var="cluster_name_primary={{.CLUSTER_NAME_PRIMARY}}"  -var="cluster_name_dr={{.CLUSTER_NAME_DR}}" -var="object_store_name={{.OBJECT_STORE_NAME}}"
+    env:
+      CIVO_TOKEN: '{{.CIVO_TOKEN}}'
+  merge-kubeconfigs:
+    desc: "Merge primary and DR kubeconfigs"
+    cmds:
+      - civo k8s config {{.CLUSTER_NAME_PRIMARY}} --region {{.PRIMARY_REGION}} --save --merge
+      - civo k8s config {{.CLUSTER_NAME_DR}} --region {{.DR_REGION}} --save --merge
+  install-gitops:
+    desc: "Insstall Argo CD + Sealed secrets on both clusters"
+    deps:
+      [merge-kubeconfigs]
+    cmds:
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
+      - helm repo add argo https://argoproj.github.io/argo-helm && helm repo update
+      - helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --wait
+      - helm upgrade --install sealed-secrets sealed-secrets/sealed-secrets --namespace kube-system --set-string fullnameOverride=sealed-secrets-controller
+      - kubectl config use-context {{.CLUSTER_NAME_DR}}
+      - helm upgrade --install argocd argo/argo-cd --namespace argocd --create-namespace --wait
+      - helm upgrade --install sealed-secrets sealed-secrets/sealed-secrets --namespace kube-system --set-string fullnameOverride=sealed-secrets-controller
+  generate-sealed-secrets:
+    desc: "Seal example secrets (DB password etc.)"
+    cmds:
+      - kubectl config use-context {{.CLUSTER_NAME_PRIMARY}}
+      - kubeseal --controller-namespace kube-system --cert /tmp/sealed-secrets-cert.pem < secrets/example-secret.yaml > argocd/sealed-secrets/db-sealed.yaml
+      - cp argocd/sealed-secrets/db-sealed.yaml argocd/sealed-secrets/db-sealed-dr.yaml
